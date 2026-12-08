@@ -18,6 +18,14 @@ Try it at: https://derycode-search-c.vercel.app
 - No tracking, no ads, no cookies
 - Installable Progressive Web App (PWA)
 
+## Look and feel
+
+The interface uses the DeryCode design system: white background, navy ink
+(#101D35), blue accents and links (#1769D2), paper panels (#F7F9FC) and hairline
+borders (#e3e9f2). Result titles are blue on white, Chrome-style, and the reader
+uses the same paper palette. A dark variant still exists behind the theme toggle
+and is remembered per device.
+
 ## How results are ranked (v2.1)
 
 Earlier builds appended whatever each source returned and sorted it loosely, so a
