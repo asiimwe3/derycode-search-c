@@ -583,7 +583,7 @@ const MAX_QUERY_WORDS = 500;
 
 // DeryCode website search — indexes derycode.publicvm.com
 import { fetchDeryCodeSite } from './derycode-site.js';
-import { rankResults, detectIntent, tokenize } from './rank.js';
+import { rankResults, detectIntent, tokenize } from '../lib/rank.js';
 
 function isAcademicQuery(q) {
   const academic = ['research', 'paper', 'study', 'theory', 'algorithm', 'analysis',
