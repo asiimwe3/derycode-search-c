@@ -583,6 +583,7 @@ const MAX_QUERY_WORDS = 500;
 
 // DeryCode website search — indexes derycode.publicvm.com
 import { fetchDeryCodeSite } from './derycode-site.js';
+import { rankResults, detectIntent, tokenize } from './rank.js';
 
 function isAcademicQuery(q) {
   const academic = ['research', 'paper', 'study', 'theory', 'algorithm', 'analysis',
@@ -677,8 +678,8 @@ export default async function handler(req, res) {
   const cleaned = q.trim().replace(/\?$/, '').trim()
     .replace(/^(what is |what is the |what is a |what are |who is |tell me about |explain |describe |how does )/i, '').trim();
   
-  const academic = isAcademicQuery(q);
-  const keywords = getKeywords(q);
+  const intent = detectIntent(q);
+  const academic = intent.academic || isAcademicQuery(q);
   const deep = req.query.deep === '1' || req.query.deep === 'true';
   
   // DeryCode Ads — fetch sponsored results inline
@@ -686,112 +687,102 @@ export default async function handler(req, res) {
     try { return await serveAds(q); } catch (e) { return []; }
   })();
   
-  const sources = [
-    fetchDeryCodeSite(q),
-    fetchStartpage(q),
-    fetchDuckDuckGo(q),
-    fetchWikipedia(cleaned).then(w => w ? [{ title: w.title, url: w.url, content: (w.extract||'').substring(0,600), engine: 'wikipedia', source: 'Wikipedia', featured: true }] : []),
-    fetchReddit(q),
-    fetchHackerNews(q),
-    fetchStackExchange(q),
-    academic ? fetchArxiv(q) : Promise.resolve([]),
-    fetchArchive(q),
-    fetchOpenLibrary(q),
-    academic ? fetchSemanticScholar(q) : Promise.resolve([]),
-    fetchGitHub(q)
-    ,
-    fetchGoogleBooks(q).then(d => d.results || []),
-    fetchGoogleNews(q).then(d => d.results || []),
-    fetchGutenberg(q).then(d => d.results || []),
-    fetchPubMed(q),
-    fetchScholar(q),
-    // Deep Web sources - always included when deep=1, otherwise conditional
-    deep ? fetchWikidata(q) : Promise.resolve([]),
-    deep ? fetchCORE(q) : Promise.resolve([]),
-    deep ? fetchWorldBank(q) : Promise.resolve([]),
-    deep ? fetchAhmia(q) : Promise.resolve([]),
-    deep ? fetchUnpaywall(q) : Promise.resolve([]),
-    deep ? fetchArchiveOrgAdvanced(q) : Promise.resolve([])
+  const wikiPromise = fetchWikipediaSearch(cleaned);
+
+  // Every source keeps its own name so the UI can show where a result came from.
+  const sourcePlan = [
+    ['derycode', fetchDeryCodeSite(q)],
+    ['startpage', fetchStartpage(q)],
+    ['bing', fetchBing(q)],
+    ['wikipedia', wikiPromise.then(w => (w ? [w] : []))],
+    ['news', fetchBingNews(q)],
+    ['reddit', fetchReddit(q)],
+    ['hackernews', fetchHackerNews(q)],
+    ['stackexchange', intent.code ? fetchStackExchange(q) : Promise.resolve([])],
+    ['github', intent.code ? fetchGitHub(q) : Promise.resolve([])],
+    ['arxiv', academic ? fetchArxiv(q) : Promise.resolve([])],
+    ['semantic-scholar', academic ? fetchSemanticScholar(q) : Promise.resolve([])],
+    ['pubmed', academic ? fetchPubMed(q) : Promise.resolve([])],
+    ['scholar', academic ? fetchScholar(q) : Promise.resolve([])],
+    ['openlibrary', intent.books ? fetchOpenLibrary(q) : Promise.resolve([])],
+    ['gutenberg', intent.books ? fetchGutenberg(q).then(d => d.results || []) : Promise.resolve([])],
+    ['google-books', intent.books ? fetchGoogleBooks(q).then(d => d.results || []) : Promise.resolve([])],
+    ['archive', intent.books || academic ? fetchArchive(q) : Promise.resolve([])],
+    ['wikidata', deep ? fetchWikidata(q) : Promise.resolve([])],
+    ['core', deep ? fetchCORE(q) : Promise.resolve([])],
+    ['worldbank', deep ? fetchWorldBank(q) : Promise.resolve([])],
+    ['ahmia', deep ? fetchAhmia(q) : Promise.resolve([])],
+    ['unpaywall', deep ? fetchUnpaywall(q) : Promise.resolve([])],
+    ['archive-advanced', deep ? fetchArchiveOrgAdvanced(q) : Promise.resolve([])]
   ];
-  
-  const settled = await Promise.allSettled(sources);
+
+  // One slow source must never hold the whole page hostage.
+  const guard = (p, ms = 4000) => Promise.race([
+    p.catch(() => []),
+    new Promise(resolve => setTimeout(() => resolve([]), ms))
+  ]);
+  // Startpage is the slowest and the most likely to stall; cap it tighter so a
+  // blocked Google relay never delays the page that Bing already answered.
+  const budget = { startpage: 3500, wikipedia: 4000, news: 4500, reddit: 4000, gutenberg: 3000,
+    archive: 4000, 'google-books': 4000, openlibrary: 4000,
+    ahmia: 3000, core: 4000, unpaywall: 4000, 'archive-advanced': 4000, worldbank: 3000, wikidata: 3000 };
+  const timed = sourcePlan.map(([name, promise]) => {
+    const ms = budget[name] || 4000;
+    if (!process.env.DC_DEBUG) return guard(promise, ms);
+    const t0 = Date.now();
+    return guard(promise, ms).then(v => {
+      console.log('[source]', name, Date.now() - t0 + 'ms', Array.isArray(v) ? v.length : 0);
+      return v;
+    });
+  });
+  const settled = await Promise.allSettled(timed);
   const allResults = [];
   const sourcesUsed = [];
-  const sourceNames = ['derycode', 'startpage', 'duckduckgo', 'wikipedia', 'reddit', 'hackernews', 'stackexchange', 'arxiv', 'archive', 'openlibrary', 'semantic-scholar', 'github', 'google-books', 'google-news', 'gutenberg', 'pubmed', 'scholar', 'wikidata', 'core', 'worldbank', 'ahmia', 'unpaywall', 'archive-advanced'];
+
+  settled.forEach((result, idx) => {
+    if (result.status === 'fulfilled' && Array.isArray(result.value) && result.value.length > 0) {
+      const name = sourcePlan[idx][0];
+      sourcesUsed.push(name);
+      for (const r of result.value) {
+        if (!r || !r.url) continue;
+        r.engine = r.engine || name;
+        allResults.push(r);
+      }
+    }
+  });
+
+  const ranked = rankResults(allResults, q, { intent, limit: 40 });
+
+  // Knowledge panel: only when Wikipedia actually matched what was asked.
+  // (Its search will happily return "Hotel Texas" for "hotels in Fort Portal".)
   let knowledgePanel = null;
-  
-  // DeryCode knowledge panel for DeryCode-related queries
+  const wikiResult = ranked.results.find(r => r.engine === 'wikipedia' && r._score >= 20);
+  if (wikiResult) {
+    knowledgePanel = { title: wikiResult.title, extract: wikiResult.content, url: wikiResult.url, source: 'Wikipedia' };
+  }
   const lowerQ = q.toLowerCase();
   if (lowerQ.includes('derycode') || lowerQ.includes('dery code') || lowerQ.includes('asiimwe')) {
     knowledgePanel = {
       title: 'DeryCode Technologies',
-      extract: 'DeryCode Technologies is a software development company founded by Asiimwe Derick in 2021, headquartered in Kampala, Uganda. The company specializes in full-stack web development, mobile apps, fintech and banking systems, blockchain and Web3 solutions, AI and automation, digital libraries, and ERP systems. Notable projects include the DeryCode Search Engine, Tropical Gardens Hotel PWA, Sageco Evergreen, Property Masters, Peters Medicare Services, SACCO Wallet, AgroLink Uganda, and Tooro Music. Contact: info@derycode.com | WhatsApp: +256 772 002 326 / +256 762 306 675',
-      url: 'https://derycode.publicvm.com',
+      extract: 'DeryCode Technologies is a software development company founded by Asiimwe Derick, headquartered in Uganda. It builds offline-first systems for schools, shops, SACCOs and hotels, and operates DeryCode Search. Contact: info@derycode.com | WhatsApp: +256 772 002 326 / +256 762 306 675',
+      url: 'https://derycode.online',
       source: 'DeryCode Knowledge Base'
     };
   }
-  
-  settled.forEach((result, idx) => {
-    if (result.status === 'fulfilled' && result.value && result.value.length > 0) {
-      if (idx === 2 && !knowledgePanel) {
-        const wiki = result.value[0];
-        knowledgePanel = { title: wiki.title, extract: wiki.content, url: wiki.url, source: 'Wikipedia' };
-      }
-      sourcesUsed.push(sourceNames[idx]);
-      for (const r of result.value) r._score = relevanceScore(r, keywords);
-      allResults.push(...result.value);
-    }
-  });
-  
-  // Sort by relevance
-  allResults.sort((a, b) => (b._score || 0) - (a._score || 0));
-  
-  // Soft dedup
-  const seen = new Set();
-  const deduped = allResults.filter(r => {
-    if (seen.has(r.url)) return false;
-    seen.add(r.url);
-    return true;
-  });
-  
-  // Filter out noise results for known entity queries
-  const filtered = deduped.filter(r => !isNoiseResult(r, q));
-  
-  // For single-word queries, filter out results with zero keyword matches in title
-  if (q.trim().split(/\s+/).length === 1 && keywords.length > 0) {
-    const singleKw = keywords[0];
-    const boosted = filtered.filter(r => {
-      const titleLower = (r.title || '').toLowerCase();
-      const urlLower = (r.url || '').toLowerCase();
-      return titleLower.includes(singleKw) || urlLower.includes(singleKw);
-    });
-    const rest = filtered.filter(r => {
-      const titleLower = (r.title || '').toLowerCase();
-      const urlLower = (r.url || '').toLowerCase();
-      return !titleLower.includes(singleKw) && !urlLower.includes(singleKw);
-    });
-    // Put exact matches first, then the rest sorted by score
-    const final = boosted.concat(rest);
-    const elapsed2 = ((Date.now() - startTime) / 1000).toFixed(2);
-    return res.status(200).json({
-      query: q, knowledgePanel,
-      ads: await adsPromise,
-      results: final.slice(0, 30),
-      count: final.length, sources: sourcesUsed, time: elapsed2,
-      limits: { maxQueryWords: MAX_QUERY_WORDS },
-      deep: deep || false,
-      deep_sources: deep ? ["Wikidata","CORE","World Bank","Ahmia (.onion)","CrossRef/Unpaywall","Internet Archive Advanced"] : []
-    });
-  }
-  
+
   const adsResult = await adsPromise;
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
-  
+
   res.status(200).json({
-    query: q, knowledgePanel,
+    query: q,
+    knowledgePanel,
     ads: adsResult,
-    results: deduped,
-    count: deduped.length, sources: sourcesUsed, time: elapsed,
+    results: ranked.results,
+    count: ranked.results.length,
+    totalFound: allResults.length,
+    sources: sourcesUsed,
+    intent: ranked.intent,
+    time: elapsed,
     limits: { maxQueryWords: MAX_QUERY_WORDS },
     deep: deep || false,
     deep_sources: deep ? ["Wikidata","CORE","World Bank","Ahmia (.onion)","CrossRef/Unpaywall","Internet Archive Advanced"] : []
@@ -800,33 +791,158 @@ export default async function handler(req, res) {
 
 // ============ SOURCES ============
 
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+function stripTags(s) {
+  return decodeHtml(String(s || '')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim());
+}
+
+function unwrapRedirect(link) {
+  let url = decodeHtml(String(link || '').trim());
+  if (!url) return '';
+  try {
+    const u = new URL(url);
+    const inner = u.searchParams.get('url') || u.searchParams.get('u');
+    if (inner && /^https?:\/\//i.test(inner)) url = inner;
+  } catch {}
+  return url;
+}
+
+function parseStartpage(html, limit = 20) {
+  const results = [];
+  const clean = stripTags;
+  const blocks = String(html).split('class="result-title').slice(1);
+  for (const block of blocks) {
+    const head = block.slice(0, 5000);
+    const href = head.match(/href="([^"]+)"/);
+    if (!href) continue;
+    const url = decodeHtml(href[1]);
+    if (!/^https?:\/\//i.test(url)) continue;
+    if (/startpage\.com/i.test(url)) continue;
+    const title = clean((head.match(/<h2[^>]*>([\s\S]*?)<\/h2>/) || [])[1]);
+    if (!title || title.length < 4) continue;
+    const snippet = clean((head.match(/<p[^>]*class="[^"]*description[^"]*"[^>]*>([\s\S]*?)<\/p>/) || [])[1]);
+    const site = clean((head.match(/class="[^"]*wgl-site-title[^"]*"[^>]*>([\s\S]*?)<\/a>/) || [])[1]);
+    let domain = '';
+    try { domain = new URL(url).hostname.replace(/^www\./, ''); } catch {}
+    results.push({
+      title: title.slice(0, 200), url,
+      content: snippet.slice(0, 500),
+      engine: 'startpage', source: site || domain || 'Google',
+      siteName: site || undefined
+    });
+    if (results.length >= limit) break;
+  }
+  return results;
+}
+
 async function fetchStartpage(q) {
   try {
     const r = await fetch('https://www.startpage.com/sp/search', {
       method: 'POST',
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
-        'Accept': 'text/html', 'Content-Type': 'application/x-www-form-urlencoded'
+        'User-Agent': UA,
+        'Accept': 'text/html,application/xhtml+xml',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Content-Type': 'application/x-www-form-urlencoded'
       },
       body: `query=${encodeURIComponent(q)}&cat=web`,
-      signal: AbortSignal.timeout(8000)
+      signal: AbortSignal.timeout(9000)
     });
+    if (!r.ok) return [];
     const html = await r.text();
-    const results = [];
-    const matches = [...html.matchAll(/<a[^>]*class="[^"]*result-title[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)<\/a>/gs)];
-    for (const m of matches.slice(0, 20)) {
-      let title = m[2].replace(/<[^>]+>/g, '').trim();
-      let url = m[1];
-      if (title.length > 3 && !title.includes('.css') && url.startsWith('http')) {
-        let domain = ''; try { domain = new URL(url).hostname.replace(/^www\./, ''); } catch {}
-        const block = html.substring(m.index, m.index + 2000);
-        const snip = block.match(/<p[^>]*class="[^"]*description[^"]*"[^>]*>(.*?)<\/p>/s) || block.match(/class="[^"]*text[^"]*"[^>]*>(.*?)<\/p>/s);
-        let content = snip ? snip[1].replace(/<[^>]+>/g,'').replace(/&amp;/g,'&').replace(/&middot;/g,'·').trim() : '';
-        results.push({ title: title.substring(0,200), url, content: content.substring(0,500), engine: 'startpage', source: domain || 'Startpage' });
-      }
-    }
-    return results;
+    return parseStartpage(html);
   } catch { return []; }
+}
+
+// Bing has its own index (not Google), which is the point: different sources.
+function parseRssItems(xml) {
+  const out = [];
+  for (const m of String(xml).matchAll(/<item>([\s\S]*?)<\/item>/gi)) {
+    const b = m[1];
+    const pick = (tag) => {
+      const mm = b.match(new RegExp('<' + tag + '[^>]*>([\\s\\S]*?)<\\/' + tag + '>', 'i'));
+      if (!mm) return '';
+      return mm[1].replace(/^<!\[CDATA\[/, '').replace(/\]\]>$/, '').trim();
+    };
+    out.push({
+      title: decodeHtml(pick('title')),
+      link: pick('link'),
+      description: pick('description'),
+      pubDate: pick('pubDate'),
+      publisher: pick('News:Source')
+    });
+  }
+  return out;
+}
+
+async function fetchBing(q) {
+  try {
+    const url = `https://www.bing.com/search?format=rss&q=${encodeURIComponent(q)}&count=30`;
+    const r = await fetch(url, {
+      headers: { 'User-Agent': UA, 'Accept': 'application/rss+xml, application/xml, text/xml' },
+      signal: AbortSignal.timeout(9000)
+    });
+    if (!r.ok) return [];
+    const xml = await r.text();
+    return parseRssItems(xml).slice(0, 20).map(it => ({
+      title: it.title,
+      url: unwrapRedirect(it.link),
+      content: stripTags(it.description).slice(0, 500),
+      engine: 'bing', source: 'Bing'
+    })).filter(x => /^https?:\/\//i.test(x.url) && x.title.length > 3);
+  } catch { return []; }
+}
+
+// News with the publisher's real URL, not a redirect wrapper.
+async function fetchBingNews(q) {
+  try {
+    const url = `https://www.bing.com/news/search?format=RSS&q=${encodeURIComponent(q)}&count=20`;
+    const r = await fetch(url, {
+      headers: { 'User-Agent': UA, 'Accept': 'application/rss+xml, application/xml, text/xml' },
+      signal: AbortSignal.timeout(9000)
+    });
+    if (!r.ok) return [];
+    const xml = await r.text();
+    return parseRssItems(xml).slice(0, 15).map(it => ({
+      title: it.title,
+      url: unwrapRedirect(it.link),
+      content: stripTags(it.description).slice(0, 500),
+      published: it.pubDate,
+      engine: 'news',
+      source: it.publisher || 'News'
+    })).filter(x => /^https?:\/\//i.test(x.url) && x.title.length > 3);
+  } catch { return []; }
+}
+
+// Wikipedia by search, not by exact title, so it answers real questions.
+async function fetchWikipediaSearch(q) {
+  try {
+    const s = await fetch(`https://en.wikipedia.org/w/api.php?action=query&format=json&list=search&srsearch=${encodeURIComponent(q)}&srlimit=3&srprop=snippet`, {
+      headers: { 'User-Agent': 'DeryCodeSearch/1.0' }, signal: AbortSignal.timeout(8000)
+    });
+    const sj = await s.json();
+    const hits = sj?.query?.search || [];
+    if (!hits.length) return null;
+    const title = hits[0].title;
+    const ex = await fetch(`https://en.wikipedia.org/w/api.php?action=query&format=json&prop=extracts&exintro=1&explaintext=1&redirects=1&titles=${encodeURIComponent(title)}`, {
+      headers: { 'User-Agent': 'DeryCodeSearch/1.0' }, signal: AbortSignal.timeout(8000)
+    });
+    const ej = await ex.json();
+    const page = Object.values(ej?.query?.pages || {})[0];
+    if (!page || page.missing !== undefined) return null;
+    return {
+      title: page.title,
+      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(page.title.replace(/ /g, '_'))}`,
+      content: (page.extract || stripTags(hits[0].snippet)).slice(0, 600),
+      engine: 'wikipedia', source: 'Wikipedia', featured: true
+    };
+  } catch { return null; }
 }
 
 async function fetchDuckDuckGo(q) {
@@ -1015,18 +1131,27 @@ async function fetchGoogleNews(q) {
   } catch { return { results: [], news: [] }; }
 }
 
+// Gutenberg's API (gutendex) is unreliable, so read its own search page.
 async function fetchGutenberg(q) {
   try {
-    const url = `https://gutendex.com/books?search=${encodeURIComponent(q)}`;
-    const r = await fetch(url, { headers: { 'User-Agent': 'DeryCodeSearch/1.0' }, signal: AbortSignal.timeout(10000) });
-    const data = await r.json();
+    const url = `https://www.gutenberg.org/ebooks/search/?query=${encodeURIComponent(q)}&submit_search=Go%21`;
+    const r = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(8000) });
+    if (!r.ok) return { results: [], books: [] };
+    const html = await r.text();
     const results = [];
     const books = [];
-    for (const book of (data?.results || []).slice(0, 8)) {
-      const authors = (book.authors || [{name:'Unknown'}]).map(a => a.name).join(', ');
-      const subjects = (book.subjects || []).join(', ');
-      results.push({ title: `${book.title} by ${authors} (FREE)`, url: `https://www.gutenberg.org/ebooks/${book.id}`, content: `Free public domain book by ${authors}. ${subjects.substring(0,500)}`, engine: 'gutenberg', source: 'Project Gutenberg' });
-      books.push({ title: book.title || '', author: authors, description: `Free public domain book. ${subjects}`, source: 'Project Gutenberg' });
+    for (const block of html.split('class="booklink"').slice(1, 9)) {
+      const href = (block.match(/href="(\/ebooks\/\d+)"/) || [])[1];
+      const title = stripTags((block.match(/class="title"[^>]*>([\s\S]*?)<\/span>/) || [])[1]);
+      const author = stripTags((block.match(/class="subtitle"[^>]*>([\s\S]*?)<\/span>/) || [])[1]);
+      if (!href || !title) continue;
+      results.push({
+        title: author ? `${title} by ${author}` : title,
+        url: `https://www.gutenberg.org${href}`,
+        content: `Free public domain ebook${author ? ' by ' + author : ''} from Project Gutenberg.`,
+        engine: 'gutenberg', source: 'Project Gutenberg'
+      });
+      books.push({ title, author: author || 'Unknown', description: 'Free public domain ebook.', source: 'Project Gutenberg' });
     }
     return { results, books };
   } catch { return { results: [], books: [] }; }

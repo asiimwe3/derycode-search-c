@@ -1,0 +1,26 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DeryCode results preview</title>
+<link rel="stylesheet" href="/dc-results.css?v=2.1">
+<style>
+:root{--bg3:#1a1a1c;--border:#2a2a2d;--gold:#d4af37;--radius:12px;--shadow:0 8px 24px rgba(0,0,0,.4)}
+body{background:#101012;color:#ddd;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;padding:16px}
+.search-section-title{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:#8f8f8f;margin:18px 0 10px}
+h1{font-size:15px;color:#8f8f8f;font-weight:500}
+</style></head>
+<body>
+<h1 id="q"></h1>
+<div id="out"></div>
+<script src="/dc-results.js?v=2.1"></script>
+<script>
+var q = new URLSearchParams(location.search).get('q') || 'maize prices in hoima today';
+document.getElementById('q').textContent = 'query: ' + q;
+window.__dcLastQuery = q;
+var openUrl = new URLSearchParams(location.search).get('open');
+fetch('/api/search?q=' + encodeURIComponent(q)).then(r=>r.json()).then(function(d){
+  document.getElementById('out').innerHTML = '<div class="search-section-title">Web results</div>' +
+    dcResults(d.results, 12, d.ads, {count:d.count,time:d.time}, q);
+  if (openUrl) dcOpenPage(openUrl, 'Test page', '', 'Test');
+});
+</script>
+</body></html>

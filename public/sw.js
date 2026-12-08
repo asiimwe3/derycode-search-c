@@ -1,9 +1,11 @@
 // DeryCode AI Service Worker
-const CACHE_NAME = 'derycode-ai-v21';
+const CACHE_NAME = 'derycode-ai-v23';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
   '/manifest.json',
+  '/dc-results.css',
+  '/dc-results.js',
   '/icons/icon-192.png',
   '/icons/icon-256.png',
   '/icons/icon-512.png',
