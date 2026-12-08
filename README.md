@@ -18,6 +18,43 @@ Try it at: https://derycode-search-c.vercel.app
 - No tracking, no ads, no cookies
 - Installable Progressive Web App (PWA)
 
+## How results are ranked (v2.1)
+
+Earlier builds appended whatever each source returned and sorted it loosely, so a
+query could show an unrelated book, an academic paper and a news item side by side.
+Every result is now scored and gated before it is shown:
+
+- **Token coverage.** A result must match at least half the meaningful words in the
+  query (stopwords removed), in the title, URL or snippet. Zero-match results never ship.
+- **Field weights.** Title match 10, URL/domain match 6, snippet match 3. An exact
+  phrase in the title adds 18; every query word in the title adds 14.
+- **Source prior.** Google-via-Startpage and Bing carry full weight; Wikipedia 0.92;
+  news 1.0 for newsy queries, 0.82 otherwise; books 1.0 only for book queries;
+  academic 1.0 only for academic queries (0.32 otherwise, which is why a stray
+  arXiv paper no longer appears under "hotels in Fort Portal").
+- **Official sources.** `.gov`, `.go.ug`, `.ac.ug`, `.edu`, `.int` and `.mil` get a
+  1.35x boost plus a flat 10, so a ministry page outranks a reposted video.
+- **Position, freshness, thin snippets.** The engine's own ordering, recent dates and
+  real snippets add small bonuses.
+- **Diversity.** Maximum three results per website, then relevance order is kept as is.
+- **Latency.** Each source has its own time budget (Startpage 3.5s, everything else
+  4s) so one slow or blocked source cannot hold up the page.
+
+Sources that were silently dead are fixed: DuckDuckGo's HTML endpoints block
+datacenter IPs, so web results now come from Startpage (Google's index) and Bing's
+own index, plus Wikipedia's search API instead of exact-title lookups. Gutendex is
+gone (it hangs); Project Gutenberg is read from its own search page. News now
+carries the publisher's real URL instead of a `news.google.com` redirect.
+
+## Opening pages inside DeryCode
+
+Result titles open an in-app reader instead of a new tab. `GET /api/scrape?url=...`
+returns the page as ordered blocks (headings, paragraphs, lists, quotes, code) plus
+byline, date, lead image, reading time and outbound links. Sites behind Cloudflare
+or a login wall are reported plainly rather than shown as a broken article, and
+"Open original" is always one tap away. The bookmark star still works, and the
+source label stays on every card so you can see which engine surfaced it.
+
 ## Technology Stack
 
 - **Core Engine:** C (POSIX sockets, fork concurrency)
@@ -36,6 +73,7 @@ Try it at: https://derycode-search-c.vercel.app
 | `/api/news?q=QUERY` | GET | Real-time news |
 | `/api/images?q=QUERY` | GET | Image search |
 | `/api/videos?q=QUERY` | GET | Video search |
+| `/api/scrape?url=URL` | GET | Reader: page as clean blocks (in-app viewer) |
 | `/api/status` | GET | Health check |
 
 ## Local Development

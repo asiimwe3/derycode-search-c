@@ -2,7 +2,7 @@ export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.json({
     engine: 'DeryCode AI',
-    version: '2.0',
+    version: '2.1',
     modes: ['AI', 'Web', 'Images', 'News', 'Code', 'Derick', 'Books', 'Maps', 'Deep', 'Videos'],
     sources: 22,
     maxResults: 512,
